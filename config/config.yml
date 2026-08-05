@@ -19,7 +19,10 @@ Nodes:
       ApiHost: "http://127.0.0.1:667"
       ApiKey: "123"
       NodeID: 41
-      NodeType: V2ray # Node type: V2ray, Vmess, Vless, Shadowsocks, Trojan, Shadowsocks-Plugin
+      NodeType: V2ray # Node type: V2ray, Vmess, Vless, Shadowsocks, Trojan, Shadowsocks-Plugin, Hysteria2
+      # SSpanel 对接:Vless 自 v1.0.4 起可用。此前只有 V2ray 能用,配面板侧的
+      # custom_config.enable_vless="1"。该组合仍然有效,且在旧版二进制上同样工作,
+      # 若可能用发行版重装建议继续沿用;NodeType: Vless 是显式写法,不需要面板标志。
       Timeout: 30 # Timeout for the api request
       EnableVless: false # Enable Vless for V2ray Type
       SpeedLimit: 0 # Mbps, Local settings will replace remote settings, 0 means disable
@@ -56,7 +59,10 @@ Nodes:
           Path: # HTTP PATH, Empty for any
           Dest: 80 # Required, Destination of fallback, check https://xtls.github.io/config/features/fallback.html for details.
           ProxyProtocolVer: 0 # Send PROXY protocol version, 0 for disable
-      DisableLocalREALITYConfig: false # If true, ignore REALITYConfigs below and only trust panel-pushed REALITY config
+      # 忽略下方 REALITYConfigs,只信任面板下发的 REALITY 配置。
+      # 自 v1.0.4 起该块可以整个省略;更早的版本缺少它会在启动时空指针崩溃,
+      # 必须留一个占位块。
+      DisableLocalREALITYConfig: false
       EnableREALITY: false # Enable REALITY TLS-on-TCP disguise (V2ray/Vless + TCP only)
       REALITYConfigs: # Used when EnableREALITY is true; see https://github.com/XTLS/REALITY
         Show: false # Print REALITY handshake debug info
