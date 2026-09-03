@@ -86,6 +86,15 @@ One ~215-line UI block, inlined verbatim in both scripts (`install.sh:16-228`, `
 - **U25** `update_shell()` uses the same staging-plus-`mv` sequence as U20, and switches from `wget` to `curl`: `install.sh` guarantees `curl` (R4), `wget` is not in `BASE_PKGS` and is absent from a minimal Debian.
 - **U26** Where a step wraps a redirection that can itself fail (`install_bbr` writing `/etc/sysctl.d/99-bbr.conf`), the redirection is enclosed in a command group — `{ printf …> "$conf"; } 2>>"$STEP_LOG"` — so bash's own "Permission denied" reaches the log rather than the screen mid-spinner.
 - **U27** Steps report real status: the sysctl write and the systemd-unit removal in `uninstall` check exit codes rather than unconditionally calling `step_ok`.
+- **U28** Menu item 2 (`更新 XrayR`) compares versions before prompting, instead of going straight to "输入指定版本". `fetch_latest_tag()` mirrors `install.sh:resolve_version()` (GitHub API, then the `releases/latest` `Location` fallback); `current_version()` reads `/usr/local/XrayR/XrayR version`. Three outcomes, each with its own prompt and default:
+  - a newer release exists → `✔ 检查更新  vA → vB`, default **y**;
+  - already newest → `· 检查更新  已是最新 vB`, default **n**;
+  - local build ahead of the newest release → `· 检查更新  本地 vA 高于最新发行版 vB`, default **n**.
+
+  All three accept a version string typed at the prompt, so "install a specific version" and "force reinstall" both survive. The latter matters: it is the only menu route to repairing a damaged install, and must not disappear merely because the version numbers match. The third outcome compares with `sort -V` rather than string equality, so a self-built binary is not mis-reported as out of date.
+- **U29** The check never gates the update. When `fetch_latest_tag()` fails, the step goes red and the flow falls back to the original free-text version prompt; `install.sh` stays the authority on which version gets installed. The `Location` fallback is load-bearing rather than defensive padding — see Verification.
+- **U30** `XrayR update` from the CLI does not run the check. It is the automation entry point, and `install.sh` already reports the version transition in its own steps.
+- **U31** Every `curl` invoked inside a step carries `-sS`. Without it the transfer progress meter is captured into `$STEP_LOG`, and since `step_fail` prints only the last 40 lines, a failed large download can push the real error out of the printed window — exactly when it is needed. The two `curl -sf` calls in `resolve_version()` were already silent.
 
 ## Success Criteria
 
@@ -97,6 +106,8 @@ One ~215-line UI block, inlined verbatim in both scripts (`install.sh:16-228`, `
 - Ctrl-C mid-download leaves a visible cursor, no `sleep` process, and no staging directory.
 - A truncated or HTML response for `XrayR.sh` leaves the existing `/usr/bin/XrayR` byte-identical and leaves no `.XrayR.*` temp file.
 - `XrayR update_shell` replaces the running script and still executes its remaining lines.
+- Menu item 2 on an up-to-date box reports `已是最新` and returns to the menu on a bare Enter, without downloading anything.
+- Menu item 2 still resolves a tag when the GitHub API is rate-limited.
 
 ## Verification
 
@@ -109,7 +120,27 @@ No Debian, systemd, apt, docker or shellcheck was available on the authoring mac
 
 Two defects were found this way and fixed: the `wait`-under-`set -e` abort in U3, and the escaping-the-log redirection error in U26.
 
-**Still unverified:** real `apt-get` behavior under `DEBIAN_FRONTEND=noninteractive` on a live box, real `systemctl` timing against the two-second `sleep`, and terminal rendering in PuTTY / Windows Terminal. Needs one manual run on a Debian 12 and a Debian 13 VPS.
+### Real-machine run (2026-09-04)
+
+A full upgrade was then run on a live Debian 12 (bookworm) x86_64 node over SSH — bash 5.2.15, `locale charmap` = UTF-8, XrayR 1.0.5 already installed — closing the three items the sandbox could not reach:
+
+- **`apt-get` under `DEBIAN_FRONTEND=noninteractive`**: `✔ 安装依赖  6 个包已就绪`, no prompt, no hang (U16 holds).
+- **Real download and digest**: `✔ 下载 XrayR  39.0 MB`, `✔ 校验完整性  dd60425106a8d222…` against the release's own `.dgst`.
+- **Real `systemctl`**: `✔ 重启 XrayR 服务  已运行` after the two-second settle.
+- **Terminal rendering**: braille frames and the `\033[26G` note column render correctly through an SSH pty.
+- **U20 aftermath**: `/usr/bin/XrayR` ends up mode 755 with the `xrayr` symlink intact and **no `.XrayR.*` temp file left** in `/usr/bin`.
+- **U21 on real config**: `✔ 检查配置模板  2 个模板有更新`, writing `config.yml.new` and `custom_inbound.json.new`.
+
+Two findings came out of that run:
+
+1. **The GitHub API was HTTP 403 (`API rate limit exceeded`) from that host.** The upgrade completed anyway, via the `Location` fallback, and the step's note said so: `✔ 解析目标版本  v1.0.5 （API 回退）`. R6's fallback and U29's reuse of it are load-bearing on real networks, not theoretical.
+2. **`curl`'s progress meter was landing in the log** — the defect fixed as U31.
+
+**Still unverified:** Debian 13 (trixie) specifically — the run above was Debian 12; and terminal rendering in PuTTY / Windows Terminal, where `XRAYR_UI_ASCII=1` is the escape hatch (U7).
+
+### Known limitation
+
+`start` / `restart` judge success by `systemctl is-active` two seconds after the command, which is what the pre-refresh script did as well. On a crash-looping unit — the test node was one, panicking on `Panel Start failed` from its panel — the check can catch the process during its brief `active` window and report `✔ 已运行` for a service that dies moments later. The step line reflects the state at the two-second mark, not stability; `XrayR log` remains the way to confirm the latter.
 
 ## Open Questions
 
@@ -130,10 +161,11 @@ Rejected. `install.sh` is executed as `bash <(curl -Ls …)` and `XrayR.sh` live
 ## References
 
 - `install.sh:16-228` — UI block; `install.sh:448` — `install_mgmt_script` (U20)
-- `XrayR.sh:15-227` — UI block; `XrayR.sh:518` — `update_shell` (U25)
+- `XrayR.sh:15-227` — UI block; `XrayR.sh:601` — `update_shell` (U25); `XrayR.sh:295` — `fetch_latest_tag` (U28)
 - `docs/brainstorms/2026-04-24-install-script-refresh-requirements.md` — R4 (curl), R9 (`/usr/bin/XrayR`), R11 (systemd dir), R13 (BBR), R15 (subcommand behavior), R22 (config drift)
 - `docs/brainstorms/2026-04-24-config-schema-version-requirements.md` — C1, the `diff -q -B -I` drift primitive now reported by U21
 
 ## Review history
 
 - 2026-09-04 — initial requirements, written after implementation and sandbox verification; U20/U25 (atomic self-replacement) added on operator request after the hazard was reported.
+- 2026-09-04 — U28-U30 (version check before the update prompt) added on operator request; U31 (`curl -sS`) and the Verification "Real-machine run" section added after the Debian 12 run.
