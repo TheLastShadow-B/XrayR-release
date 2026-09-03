@@ -370,11 +370,11 @@ download_release() {
     local url="https://github.com/TheLastShadow-B/XrayR/releases/download/${tag}/XrayR-${ARCH_SLUG}.zip"
     local zip_path="${STAGING}/XrayR-${ARCH_SLUG}.zip"
 
-    curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+    curl -sS --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
         -o "$zip_path" "$url" \
         || die "下载 XrayR ${tag} 失败: ${url}"
 
-    curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+    curl -sS --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
         -o "${zip_path}.dgst" "${url}.dgst" \
         || die "下载校验文件失败（${url}.dgst 不存在）；无法校验完整性，终止安装"
 
@@ -431,7 +431,7 @@ install_xrayr() {
 
     # systemd unit：首次安装写入；已存在则保留（R7 / R21）
     if [[ ! -f /etc/systemd/system/XrayR.service ]]; then
-        curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+        curl -sS --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
             -o /etc/systemd/system/XrayR.service \
             "https://raw.githubusercontent.com/TheLastShadow-B/XrayR-release/master/XrayR.service" \
             || die "下载 XrayR.service 失败"
@@ -453,7 +453,7 @@ install_mgmt_script() {
     local first
     MGMT_TMP=$(mktemp /usr/bin/.XrayR.XXXXXX) || die "无法在 /usr/bin 下创建临时文件"
 
-    curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+    curl -sS --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
         -o "$MGMT_TMP" \
         "https://raw.githubusercontent.com/TheLastShadow-B/XrayR-release/master/XrayR.sh" \
         || die "下载 XrayR 管理脚本失败"
