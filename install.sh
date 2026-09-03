@@ -250,10 +250,14 @@ info() {
 # ---------- staging + ERR trap (R3) ----------
 
 STAGING=""
+MGMT_TMP=""
 cleanup() {
     ui_cleanup
     if [[ -n "$STAGING" && -d "$STAGING" ]]; then
         rm -rf "$STAGING"
+    fi
+    if [[ -n "$MGMT_TMP" && -f "$MGMT_TMP" ]]; then
+        rm -f "$MGMT_TMP"
     fi
 }
 trap cleanup EXIT
@@ -441,11 +445,25 @@ install_xrayr() {
 # ---------- 步骤 7: R9 management script ----------
 
 install_mgmt_script() {
+    # /usr/bin/XrayR 很可能正是当前运行中的脚本（`XrayR update` 就是从它调进来的）。
+    # bash 边读边执行，原地覆盖会让它读到写了一半的内容，因此先下载到同一文件系统上的
+    # 临时文件再 mv —— rename(2) 只换目录项，运行中的进程仍持有旧 inode。
+    # 临时文件必须落在 /usr/bin 内：跨文件系统的 mv 会退化成 copy+unlink，不再原子。
+    local first
+    MGMT_TMP=$(mktemp /usr/bin/.XrayR.XXXXXX) || die "无法在 /usr/bin 下创建临时文件"
+
     curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
-        -o /usr/bin/XrayR \
+        -o "$MGMT_TMP" \
         "https://raw.githubusercontent.com/TheLastShadow-B/XrayR-release/master/XrayR.sh" \
         || die "下载 XrayR 管理脚本失败"
-    chmod +x /usr/bin/XrayR
+
+    # 截断的下载 curl 未必报错；替换前先确认拿到的确实是脚本
+    first=$(head -n 1 "$MGMT_TMP" 2>/dev/null || true)
+    [[ "$first" == '#!'*bash* ]] || die "下载到的管理脚本内容异常（首行不是 #!...bash），已放弃替换"
+
+    chmod 755 "$MGMT_TMP"
+    mv -f "$MGMT_TMP" /usr/bin/XrayR || die "替换 /usr/bin/XrayR 失败"
+    MGMT_TMP=""
     ln -sf /usr/bin/XrayR /usr/bin/xrayr
     STEP_NOTE="/usr/bin/XrayR"
 }

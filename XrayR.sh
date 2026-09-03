@@ -512,22 +512,55 @@ install_bbr() {
 }
 
 update_shell() {
-    # 用 curl 而非 wget：install.sh 保证安装 curl，wget 在精简 Debian 上未必存在
+    # 两点：
+    #  1) 用 curl 而非 wget —— install.sh 保证安装 curl，wget 在精简 Debian 上未必存在。
+    #  2) /usr/bin/XrayR 正是当前运行中的这个文件，bash 边读边执行，不能原地覆盖。
+    #     先下到同一文件系统（/usr/bin 内）的临时文件，再 mv 原子替换：rename(2) 只换
+    #     目录项，本进程后续仍从旧 inode 读取，不会读到写了一半的脚本。
+    local tmp first
     step_start "升级管理脚本"
-    if curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
-        -o /usr/bin/XrayR \
+
+    if ! tmp=$(mktemp /usr/bin/.XrayR.XXXXXX 2>>"$STEP_LOG"); then
+        step_fail
+        ui_warn "无法在 /usr/bin 下创建临时文件"
+        before_show_menu
+        return 1
+    fi
+
+    if ! curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+        -o "$tmp" \
         "https://raw.githubusercontent.com/TheLastShadow-B/XrayR-release/master/XrayR.sh" \
         >>"$STEP_LOG" 2>&1; then
-        chmod +x /usr/bin/XrayR
-        ln -sf /usr/bin/XrayR /usr/bin/xrayr
-        step_ok "当前 ${version}"
-        ui_line "升级成功，请重新运行脚本"
-        exit 0
-    else
+        rm -f "$tmp"
         step_fail
         ui_warn "下载脚本失败，请检查本机能否连接 Github"
         before_show_menu
+        return 1
     fi
+
+    # 截断的下载 curl 未必报错；替换前先确认拿到的确实是脚本
+    first=$(head -n 1 "$tmp" 2>/dev/null || true)
+    if [[ "$first" != '#!'*bash* ]]; then
+        rm -f "$tmp"
+        step_fail
+        ui_warn "下载到的脚本内容异常（首行不是 #!...bash），已放弃替换"
+        before_show_menu
+        return 1
+    fi
+
+    chmod 755 "$tmp"
+    if ! mv -f "$tmp" /usr/bin/XrayR 2>>"$STEP_LOG"; then
+        rm -f "$tmp"
+        step_fail
+        ui_warn "替换 /usr/bin/XrayR 失败"
+        before_show_menu
+        return 1
+    fi
+    ln -sf /usr/bin/XrayR /usr/bin/xrayr
+
+    step_ok "当前 ${version}"
+    ui_line "升级成功，请重新运行脚本"
+    exit 0
 }
 
 # 0: running, 1: not running, 2: not installed
