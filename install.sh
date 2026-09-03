@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# XrayR 一键安装脚本 (TheLastShadow-B fork)
+# XrayR 一键安装 / 升级脚本 (TheLastShadow-B fork)
 # 支持：Debian 12 (Bookworm) / 13 (Trixie)，x86_64
 # 详细设计：docs/brainstorms/2026-04-24-install-script-refresh-requirements.md
 
@@ -9,12 +9,233 @@ set -euo pipefail
 red='\033[0;31m'
 green='\033[0;32m'
 yellow='\033[0;33m'
+dim='\033[2m'
 plain='\033[0m'
+
+# ==== ui block · 与 XrayR.sh 中的同名代码块保持同步 ====
+#
+# 分步进度 UI：每步左侧一个转圈动画，结束后就地替换为 ✔ / ✘ / ·。
+#
+# 用法：
+#   run_step "下载 XrayR" download_release      # 常规：成功打勾，失败打叉并吐日志
+#   step_start "启动服务"; ...; step_ok "已运行" # 需要自定义收尾时手动分解
+#
+# 约定：
+#   * 被 run_step 调用的函数，其 stdout/stderr 全部进 $STEP_LOG，屏幕上只留一行状态。
+#   * 成功行右侧的备注：函数内设置 STEP_NOTE，或调用 step_ok "备注"。
+#   * UI 自身的输出走 fd 3（ui_init 里 dup 自 stdout），因此不受命令重定向影响 ——
+#     即使 die() 在 run_step 内部触发，✘ 那一行也会打在屏幕上而不是掉进日志里。
+#   * 备注列用终端的 CHA 转义（\033[NG）对齐，由终端计算列宽，不需要自己算中文宽度；
+#     代价是步骤标签的显示宽度必须小于 UI_NOTE_COL，否则备注会盖住标签尾部。
+
+STEP_LOG=""
+STEP_NOTE=""
+UI_TTY=0
+UI_ACTIVE=0
+UI_PID=""
+UI_MSG=""
+UI_T0=0
+UI_LOG_MARK=0
+UI_NOTE_COL=26
+UI_FRAMES=""
+UI_OK=""
+UI_FAIL=""
+UI_SKIP=""
+UI_RULE=""
+
+# ui_init [日志路径]
+ui_init() {
+    exec 3>&1
+
+    if [[ -t 1 && -z "${XRAYR_UI_PLAIN:-}" ]]; then
+        UI_TTY=1
+    else
+        red=''; green=''; yellow=''; dim=''; plain=''
+    fi
+
+    if [[ "$(locale charmap 2>/dev/null)" == "UTF-8" && -z "${XRAYR_UI_ASCII:-}" ]]; then
+        UI_FRAMES='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+        UI_OK='✔'; UI_FAIL='✘'; UI_SKIP='·'
+        UI_RULE='────────────────────────────────────────'
+    else
+        UI_FRAMES='|/-\'
+        UI_OK='+'; UI_FAIL='x'; UI_SKIP='-'
+        UI_RULE='----------------------------------------'
+    fi
+
+    # 日志落在 /var/log（root 拥有，规避 /tmp 的符号链接攻击）；不可用时退回 mktemp
+    local f="${1:-/var/log/xrayr.log}"
+    if [[ -d /var/log && ! -L /var/log && ! -L "$f" ]] && { [[ ! -e "$f" ]] || [[ -f "$f" ]]; } \
+        && : >>"$f" 2>/dev/null; then
+        STEP_LOG="$f"
+    else
+        STEP_LOG=$(mktemp -t xrayr-log.XXXXXX)
+    fi
+
+    # 超过 1 MB 就截断，避免反复升级把日志养大
+    if [[ -f "$STEP_LOG" ]] && [[ $(wc -c <"$STEP_LOG") -gt 1048576 ]]; then
+        : >"$STEP_LOG"
+    fi
+    printf '\n===== %s · %s =====\n' "$(date '+%F %T')" "${0##*/}" >>"$STEP_LOG"
+    return 0
+}
+
+# 恢复终端状态；注册到 EXIT / INT 上，保证异常退出不会留下隐藏的光标和活着的转圈进程
+ui_cleanup() {
+    if [[ -n "$UI_PID" ]]; then
+        kill "$UI_PID" 2>/dev/null || true
+        UI_PID=""
+        if [[ $UI_TTY -eq 1 ]]; then
+            printf '\r\033[K' >&3
+        fi
+    fi
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '\033[?25h' >&3
+    fi
+    return 0
+}
+
+_ui_spin() {
+    local i=0 n=${#UI_FRAMES}
+    while :; do
+        printf '\r\033[K%b%s%b %s' "$yellow" "${UI_FRAMES:i % n:1}" "$plain" "$UI_MSG" >&3
+        i=$(( i + 1 ))
+        sleep 0.08
+    done
+}
+
+_ui_stop() {
+    if [[ -n "$UI_PID" ]]; then
+        kill "$UI_PID" 2>/dev/null || true
+        wait "$UI_PID" 2>/dev/null || true
+        UI_PID=""
+    fi
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '\r\033[K\033[?25h' >&3
+    fi
+    return 0
+}
+
+step_start() {
+    UI_MSG="$1"
+    UI_ACTIVE=1
+    UI_T0=$SECONDS
+    STEP_NOTE=""
+    printf '\n### %s\n' "$UI_MSG" >>"$STEP_LOG"
+    UI_LOG_MARK=$(( $(wc -c <"$STEP_LOG" 2>/dev/null || echo 0) ))
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '\033[?25l' >&3
+        _ui_spin &
+        UI_PID=$!
+    else
+        printf -- '-> %s\n' "$UI_MSG" >&3
+    fi
+    return 0
+}
+
+step_ok() {
+    local note="${1:-$STEP_NOTE}"
+    local secs=$(( SECONDS - UI_T0 ))
+    _ui_stop
+    UI_ACTIVE=0
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '%b%s%b %s\033[%dG%b%s%b\n' \
+            "$green" "$UI_OK" "$plain" "$UI_MSG" "$UI_NOTE_COL" "$dim" "$note" "$plain" >&3
+    else
+        printf -- '[ok] %s (%ss)%s\n' "$UI_MSG" "$secs" "${note:+  $note}" >&3
+    fi
+    return 0
+}
+
+step_skip() {
+    local note="${1:-已跳过}"
+    _ui_stop
+    UI_ACTIVE=0
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '%b%s %s\033[%dG%s%b\n' \
+            "$dim" "$UI_SKIP" "$UI_MSG" "$UI_NOTE_COL" "$note" "$plain" >&3
+    else
+        printf -- '[--] %s  %s\n' "$UI_MSG" "$note" >&3
+    fi
+    return 0
+}
+
+step_fail() {
+    local code="${1:-}"
+    _ui_stop
+    UI_ACTIVE=0
+    if [[ $UI_TTY -eq 1 ]]; then
+        printf '%b%s%b %s\033[%dG%b%s%b\n' \
+            "$red" "$UI_FAIL" "$plain" "$UI_MSG" "$UI_NOTE_COL" \
+            "$red" "失败${code:+ (exit ${code})}" "$plain" >&3
+    else
+        printf -- '[!!] %s 失败%s\n' "$UI_MSG" "${code:+ (exit ${code})}" >&3
+    fi
+    _ui_dump_log
+    return 0
+}
+
+# 只打印当前步骤写入的那一段日志（UI_LOG_MARK 之后），最多 40 行
+_ui_dump_log() {
+    local body
+    [[ -s "$STEP_LOG" ]] || return 0
+    body=$(tail -c "+$(( UI_LOG_MARK + 1 ))" "$STEP_LOG" 2>/dev/null | tail -n 40)
+    [[ -n "$body" ]] || return 0
+    {
+        printf '\n%b  %s 日志尾部 %s%b\n' "$dim" "${UI_RULE:0:8}" "${UI_RULE:0:22}" "$plain"
+        printf '%s\n' "$body" | sed 's/^/  /'
+        printf '%b  %s%b\n' "$dim" "$UI_RULE" "$plain"
+        printf '%b  完整日志: %s%b\n\n' "$dim" "$STEP_LOG" "$plain"
+    } >&3
+    return 0
+}
+
+# run_step [-n 成功备注] "标签" 命令 [参数...]
+# -n 用于 systemctl 这类无法自己设置 STEP_NOTE 的外部命令；函数内设的 STEP_NOTE 优先。
+run_step() {
+    local note=""
+    if [[ "${1:-}" == "-n" ]]; then
+        note="$2"; shift 2
+    fi
+    local msg="$1"; shift
+    local rc=0
+    step_start "$msg"
+    "$@" >>"$STEP_LOG" 2>&1 || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        step_ok "${STEP_NOTE:-$note}"
+    else
+        step_fail "$rc"
+    fi
+    return $rc
+}
+
+ui_title() {
+    printf '\n%b%s%b\n\n' "$green" "$1" "$plain" >&3
+}
+
+ui_line() {
+    printf '%s\n' "$1" >&3
+}
+
+ui_done() {
+    printf '\n%b%s %s%b\n\n' "$green" "$UI_OK" "$1" "$plain" >&3
+}
+
+ui_warn() {
+    printf '%b%s%b\n' "$yellow" "$1" "$plain" >&3
+}
+# ==== /ui block ====
 
 # ---------- helpers ----------
 
 die() {
-    echo -e "${red}错误：${plain} $*" >&2
+    # 步骤内触发时先把该步标红并吐日志；UI 走 fd 3，不会被 run_step 的重定向吞掉
+    if [[ $UI_ACTIVE -eq 1 ]]; then
+        printf '错误：%s\n' "$*" >>"$STEP_LOG"
+        step_fail
+    else
+        echo -e "${red}错误：${plain} $*" >&2
+    fi
     exit 1
 }
 
@@ -30,11 +251,18 @@ info() {
 
 STAGING=""
 cleanup() {
-    [[ -n "$STAGING" && -d "$STAGING" ]] && rm -rf "$STAGING"
+    ui_cleanup
+    if [[ -n "$STAGING" && -d "$STAGING" ]]; then
+        rm -rf "$STAGING"
+    fi
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
 
 # ---------- R1: root + OS check ----------
+#
+# 这几项在 UI 初始化之前跑：它们是"直接劝退"型错误，需要原样打印多行说明，
+# 塞进转圈步骤里反而看不清。
 
 [[ $EUID -ne 0 ]] && die "必须使用 root 用户运行此脚本"
 
@@ -61,20 +289,32 @@ case "$arch" in
     *) die "本脚本仅支持 x86_64 / amd64 架构，检测到: ${arch}" ;;
 esac
 
-# ---------- R11: systemd dir sanity ----------
+# ---------- 步骤 1: 环境自检 (R11) ----------
 
-[[ -d /etc/systemd/system && ! -L /etc/systemd/system ]] || die "/etc/systemd/system 不存在或是符号链接，无法安装 systemd 单元"
-
-# ---------- install_base (R4 prerequisite) ----------
-
-install_base() {
-    info "安装依赖 (curl ca-certificates unzip tar cron socat)..."
-    apt-get update -qq
-    apt-get install -y curl ca-certificates unzip tar cron socat
-    command -v curl >/dev/null 2>&1 || die "install_base 完成后仍找不到 curl；请检查 apt 源"
+check_environment() {
+    # R11: systemd 目录必须是真目录，否则会写出一个孤儿 unit
+    if [[ ! -d /etc/systemd/system || -L /etc/systemd/system ]]; then
+        die "/etc/systemd/system 不存在或是符号链接，无法安装 systemd 单元"
+    fi
+    STEP_NOTE="Debian ${VERSION_ID} · ${arch}"
 }
 
-# ---------- R6: resolve version ----------
+# ---------- 步骤 2: install_base (R4 prerequisite) ----------
+
+BASE_PKGS=(curl ca-certificates unzip tar cron socat)
+
+install_base() {
+    # 输出被收进日志，交互式提问会变成"转圈转到天荒地老"，必须强制非交互
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y "${BASE_PKGS[@]}"
+    command -v curl >/dev/null 2>&1 || die "install_base 完成后仍找不到 curl；请检查 apt 源"
+    STEP_NOTE="${#BASE_PKGS[@]} 个包已就绪"
+}
+
+# ---------- 步骤 3: R6 resolve version ----------
+
+RESOLVED_TAG=""
 
 resolve_version() {
     local requested="${1:-}"
@@ -86,7 +326,8 @@ resolve_version() {
         if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
             die "版本格式无效: ${requested}（期望 vX.Y.Z）"
         fi
-        echo "$tag"
+        RESOLVED_TAG="$tag"
+        STEP_NOTE="$tag （指定）"
         return
     fi
 
@@ -96,7 +337,8 @@ resolve_version() {
     if [[ -n "$api_body" ]]; then
         tag=$(echo "$api_body" | grep '"tag_name":' | head -1 | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')
         if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "$tag"
+            RESOLVED_TAG="$tag"
+            STEP_NOTE="$tag"
             return
         fi
     fi
@@ -108,30 +350,35 @@ resolve_version() {
         | sed -n 's|^https://github\.com/TheLastShadow-B/XrayR/releases/tag/\(v[0-9][^[:space:]]*\)$|\1|p' \
         | head -1)
     if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-        echo "$tag"
+        RESOLVED_TAG="$tag"
+        STEP_NOTE="$tag （API 回退）"
         return
     fi
 
     die "无法解析 XrayR 最新版本（API + Location 回退均失败）"
 }
 
-# ---------- R4 + R5: download + integrity ----------
+# ---------- 步骤 4 + 5: R4 download / R5 integrity ----------
 
-download_and_verify() {
+download_release() {
     local tag="$1"
     local url="https://github.com/TheLastShadow-B/XrayR/releases/download/${tag}/XrayR-${ARCH_SLUG}.zip"
     local zip_path="${STAGING}/XrayR-${ARCH_SLUG}.zip"
-    local dgst_path="${zip_path}.dgst"
 
-    info "下载 XrayR ${tag} ..."
     curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
         -o "$zip_path" "$url" \
         || die "下载 XrayR ${tag} 失败: ${url}"
 
-    info "下载校验文件 .dgst ..."
     curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
-        -o "$dgst_path" "${url}.dgst" \
+        -o "${zip_path}.dgst" "${url}.dgst" \
         || die "下载校验文件失败（${url}.dgst 不存在）；无法校验完整性，终止安装"
+
+    STEP_NOTE=$(awk -v b="$(wc -c <"$zip_path")" 'BEGIN{printf "%.1f MB", b / 1048576}')
+}
+
+verify_release() {
+    local zip_path="${STAGING}/XrayR-${ARCH_SLUG}.zip"
+    local dgst_path="${zip_path}.dgst"
 
     # 提取 SHA-256 行。release.yml 用 `openssl dgst -sha256` + sed 剥掉 (filename)，
     # 现代 OpenSSL 输出行头为 "SHA2-256=" (旧版为 "SHA256=")，两种都接受。
@@ -146,10 +393,10 @@ download_and_verify() {
   expected: $expected
   actual:   $actual"
     fi
-    info "SHA256 校验通过: ${actual:0:16}..."
+    STEP_NOTE="${actual:0:16}…"
 }
 
-# ---------- R7: install / upgrade with deny-list preservation ----------
+# ---------- 步骤 6: R7 install / upgrade with deny-list preservation ----------
 
 install_xrayr() {
     local zip_path="${STAGING}/XrayR-${ARCH_SLUG}.zip"
@@ -185,10 +432,13 @@ install_xrayr() {
             || die "下载 XrayR.service 失败"
         systemctl daemon-reload
         systemctl enable XrayR >/dev/null 2>&1 || true
+        STEP_NOTE="/usr/local/XrayR · 已注册 systemd"
+    else
+        STEP_NOTE="/usr/local/XrayR"
     fi
 }
 
-# ---------- R9: management script ----------
+# ---------- 步骤 7: R9 management script ----------
 
 install_mgmt_script() {
     curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
@@ -197,9 +447,10 @@ install_mgmt_script() {
         || die "下载 XrayR 管理脚本失败"
     chmod +x /usr/bin/XrayR
     ln -sf /usr/bin/XrayR /usr/bin/xrayr
+    STEP_NOTE="/usr/bin/XrayR"
 }
 
-# ---------- R22: config drift detection ----------
+# ---------- 步骤 9: R22 config drift detection ----------
 
 # 比对本地 /etc/XrayR/ 下的模板文件与发行包中的新模板，内容不同则写 .new 并提示
 # 用户手动合并。本函数从不修改既有配置本身（与 R7 一致）。
@@ -221,20 +472,24 @@ check_config_drift() {
             rm -f "${dst}.new"
         fi
     done
+    if [[ ${#DRIFTED_FILES[@]} -eq 0 ]]; then
+        STEP_NOTE="无差异"
+    else
+        STEP_NOTE="${#DRIFTED_FILES[@]} 个模板有更新"
+    fi
 }
 
 print_drift_banner() {
     [[ ${#DRIFTED_FILES[@]} -eq 0 ]] && return 0
-    echo
-    echo -e "${yellow}⚠️  检测到新版模板与本地配置存在差异：${plain}"
     local f
+    ui_warn "⚠️  检测到新版模板与本地配置存在差异："
     for f in "${DRIFTED_FILES[@]}"; do
-        echo -e "${yellow}    /etc/XrayR/${f}.new${plain}"
+        ui_warn "    /etc/XrayR/${f}.new"
     done
-    echo
-    echo -e "${yellow}    查看差异:  diff /etc/XrayR/${DRIFTED_FILES[0]}{,.new}${plain}"
-    echo -e "${yellow}    按需手动合并；合并后可删除对应 .new 文件${plain}"
-    echo
+    ui_warn ""
+    ui_warn "    查看差异:  diff /etc/XrayR/${DRIFTED_FILES[0]}{,.new}"
+    ui_warn "    按需手动合并；合并后可删除对应 .new 文件"
+    ui_warn ""
 }
 
 # ---------- R10: Hy2 pre-flight banner ----------
@@ -243,53 +498,83 @@ hy2_preflight_check() {
     # 匹配：行首空白（非 #）+ NodeType: + 可选引号 + Hysteria2 + 可选引号 + 可选尾部注释
     local pat='^[[:space:]]*NodeType:[[:space:]]*["'\'']?Hysteria2["'\'']?[[:space:]]*(#.*)?$'
     if [[ -f /etc/XrayR/config.yml ]] && grep -Eq "$pat" /etc/XrayR/config.yml; then
-        echo
-        echo -e "${yellow}⚠️  Hysteria 2 节点检测到。请确认：${plain}"
-        echo -e "${yellow}   1. CertConfig.CertMode 必须是 file / http / dns（none 会启动失败）${plain}"
-        echo -e "${yellow}   2. 对应监听端口（UDP）必须在防火墙与安全组放行${plain}"
-        echo
+        ui_warn "⚠️  Hysteria 2 节点检测到。请确认："
+        ui_warn "   1. CertConfig.CertMode 必须是 file / http / dns（none 会启动失败）"
+        ui_warn "   2. 对应监听端口（UDP）必须在防火墙与安全组放行"
+        ui_warn ""
     fi
 }
 
 # ---------- main ----------
 
-info "开始安装 XrayR (TheLastShadow-B fork)"
-install_base
+# 升级还是首装？先于任何写操作判定，用于标题与收尾提示
+IS_UPGRADE=0
+CURRENT_VER=""
+if [[ -x /usr/local/XrayR/XrayR ]]; then
+    IS_UPGRADE=1
+    CURRENT_VER=$(timeout 5 /usr/local/XrayR/XrayR version 2>/dev/null | head -1 | awk '{print $2}' || true)
+    [[ "$CURRENT_VER" =~ ^[0-9]+\.[0-9]+ ]] || CURRENT_VER=""
+fi
+
+ui_init
+if [[ $IS_UPGRADE -eq 1 ]]; then
+    ui_title "XrayR 升级${CURRENT_VER:+ · 当前 v${CURRENT_VER}}"
+else
+    ui_title "XrayR 安装"
+fi
+
+run_step "检查运行环境" check_environment
+run_step "安装依赖"     install_base
+run_step "解析目标版本" resolve_version "${1:-}"
 
 STAGING=$(mktemp -d -t xrayr-install.XXXXXX)
-TAG=$(resolve_version "${1:-}")
-info "目标版本: ${TAG}"
 
-download_and_verify "$TAG"
-install_xrayr
-install_mgmt_script
+run_step "下载 XrayR"   download_release "$RESOLVED_TAG"
+run_step "校验完整性"   verify_release
+run_step "安装程序文件" install_xrayr
+run_step "更新管理脚本" install_mgmt_script
 
 # 启动或重启服务
 if systemctl is-active --quiet XrayR; then
-    systemctl restart XrayR
+    step_start "重启 XrayR 服务"
+    systemctl restart XrayR >>"$STEP_LOG" 2>&1 || true
     sleep 2
     if systemctl is-active --quiet XrayR; then
-        info "XrayR 重启成功"
+        step_ok "已运行"
     else
-        warn "XrayR 重启失败，请使用 XrayR log 查看日志"
+        step_fail
+        ui_warn "XrayR 重启失败，请使用 XrayR log 查看日志"
     fi
+elif [[ $IS_UPGRADE -eq 1 ]]; then
+    step_start "重启 XrayR 服务"
+    step_skip "升级前本就未运行，未自动启动"
 else
-    if [[ -f /etc/XrayR/config.yml ]]; then
-        # 初次安装的 config.yml 来自模板，未必已被编辑 — 不自动启动，提示操作者
-        info ""
-        info "安装完成。请先编辑 /etc/XrayR/config.yml，配置面板/节点后执行："
-        info "  XrayR start"
-        info ""
-        info "详细文档: https://github.com/TheLastShadow-B/XrayR"
-    fi
+    step_start "启动 XrayR 服务"
+    step_skip "待配置后执行 XrayR start"
 fi
 
-check_config_drift
+run_step "检查配置模板" check_config_drift
+
+if [[ $IS_UPGRADE -eq 1 && -n "$CURRENT_VER" && "v${CURRENT_VER}" != "$RESOLVED_TAG" ]]; then
+    ui_done "升级完成 · v${CURRENT_VER} → ${RESOLVED_TAG}"
+elif [[ $IS_UPGRADE -eq 1 ]]; then
+    ui_done "升级完成 · ${RESOLVED_TAG}"
+else
+    ui_done "安装完成 · ${RESOLVED_TAG}"
+fi
+
 print_drift_banner
 hy2_preflight_check
 
-cat <<'EOF'
+if [[ $IS_UPGRADE -eq 0 ]]; then
+    info "请先编辑 /etc/XrayR/config.yml 配置面板/节点，然后执行："
+    info "  XrayR start"
+    info ""
+    info "详细文档: https://github.com/TheLastShadow-B/XrayR"
+    info ""
+fi
 
+cat <<'EOF'
 XrayR 管理脚本使用方法 (兼容 xrayr，大小写不敏感):
 ------------------------------------------
 XrayR                    - 显示管理菜单 (功能更多)
