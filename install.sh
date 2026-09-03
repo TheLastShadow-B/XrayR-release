@@ -3,6 +3,7 @@
 # XrayR 一键安装 / 升级脚本 (TheLastShadow-B fork)
 # 支持：Debian 12 (Bookworm) / 13 (Trixie)，x86_64
 # 详细设计：docs/brainstorms/2026-04-24-install-script-refresh-requirements.md
+#           docs/brainstorms/2026-09-04-stepwise-progress-ui-requirements.md
 
 set -euo pipefail
 

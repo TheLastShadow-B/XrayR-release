@@ -1,4 +1,8 @@
 #!/bin/bash
+#
+# XrayR 管理脚本 (TheLastShadow-B fork)
+# 详细设计：docs/brainstorms/2026-04-24-install-script-refresh-requirements.md
+#           docs/brainstorms/2026-09-04-stepwise-progress-ui-requirements.md
 
 red='\033[0;31m'
 green='\033[0;32m'
