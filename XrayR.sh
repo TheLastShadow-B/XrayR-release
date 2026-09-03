@@ -288,11 +288,94 @@ install() {
     fi
 }
 
+# 查询最新 release tag。主路径 GitHub API，回退解析 releases/latest 的 Location ——
+# 与 install.sh:resolve_version() 同源。这里只是"先看一眼"用于引导菜单，解析失败
+# 不阻断更新流程；真正的版本决定权仍在 install.sh 手上。
+LATEST_TAG=""
+fetch_latest_tag() {
+    local body tag=""
+    body=$(curl -sf --max-time 10 \
+        "https://api.github.com/repos/TheLastShadow-B/XrayR/releases/latest" 2>>"$STEP_LOG" || true)
+    if [[ -n "$body" ]]; then
+        tag=$(echo "$body" | grep '"tag_name":' | head -1 \
+            | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')
+    fi
+    if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+        tag=$(curl -sI --max-time 10 "https://github.com/TheLastShadow-B/XrayR/releases/latest" 2>>"$STEP_LOG" \
+            | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' \
+            | sed -n 's|^https://github\.com/TheLastShadow-B/XrayR/releases/tag/\(v[0-9][^[:space:]]*\)$|\1|p' \
+            | head -1)
+    fi
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
+    LATEST_TAG="$tag"
+    return 0
+}
+
+# 已安装的版本号（不带 v 前缀）；取不到就返回空
+current_version() {
+    local v=""
+    if [[ -x /usr/local/XrayR/XrayR ]]; then
+        v=$(timeout 5 /usr/local/XrayR/XrayR version 2>/dev/null | head -1 | awk '{print $2}' || true)
+    fi
+    [[ "$v" =~ ^[0-9]+\.[0-9]+ ]] || v=""
+    printf '%s' "$v"
+}
+
 update() {
     # 注意：不要复用全局 $version（那是本脚本自身的版本号）
     local target=""
     if [[ $# == 0 ]]; then
-        echo && echo -n -e "输入指定版本(默认最新版): " && read target
+        # 菜单入口：先比对版本，再按结果决定怎么问
+        local cur newest state ans
+        cur=$(current_version)
+
+        step_start "检查更新"
+        if ! fetch_latest_tag; then
+            step_fail
+            ui_warn "无法获取最新版本号（网络不通或 GitHub 限流），退回手动输入"
+            echo && echo -n -e "输入指定版本(默认最新版): " && read target
+        else
+            # sort -V 做真正的版本比较：本地跑自编译版时不该谎报"发现新版本"
+            newest=$(printf '%s\n%s\n' "$cur" "${LATEST_TAG#v}" | sort -V | tail -1)
+            if [[ -z "$cur" ]]; then
+                state=update
+            elif [[ "v${cur}" == "$LATEST_TAG" ]]; then
+                state=latest
+            elif [[ "$newest" == "$cur" ]]; then
+                state=ahead
+            else
+                state=update
+            fi
+
+            case "$state" in
+                update)
+                    step_ok "${cur:+v${cur} → }${LATEST_TAG}"
+                    ui_line ""
+                    ui_line "发现新版本。回车更新 / 输入版本号装指定版 / n 取消"
+                    read -r -p "选择 [默认y]: " ans
+                    case "${ans:-y}" in
+                        [Yy]) target="" ;;
+                        [Nn]) show_menu; return 0 ;;
+                        *)    target="$ans" ;;
+                    esac
+                    ;;
+                latest|ahead)
+                    if [[ "$state" == latest ]]; then
+                        step_skip "已是最新 ${LATEST_TAG}"
+                    else
+                        step_skip "本地 v${cur} 高于最新发行版 ${LATEST_TAG}"
+                    fi
+                    ui_line ""
+                    ui_line "回车返回菜单 / y 强制重装 / 输入版本号装指定版"
+                    read -r -p "选择 [默认n]: " ans
+                    case "${ans:-n}" in
+                        [Nn]) show_menu; return 0 ;;
+                        [Yy]) target="" ;;
+                        *)    target="$ans" ;;
+                    esac
+                    ;;
+            esac
+        fi
     else
         target="${2:-}"
     fi
@@ -531,7 +614,7 @@ update_shell() {
         return 1
     fi
 
-    if ! curl --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
+    if ! curl -sS --fail --location --retry 3 --retry-delay 2 --connect-timeout 10 \
         -o "$tmp" \
         "https://raw.githubusercontent.com/TheLastShadow-B/XrayR-release/master/XrayR.sh" \
         >>"$STEP_LOG" 2>&1; then
